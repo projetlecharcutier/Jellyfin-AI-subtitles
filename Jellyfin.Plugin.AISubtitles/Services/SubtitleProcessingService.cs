@@ -99,7 +99,7 @@ internal sealed class SubtitleProcessingService
         }
         finally
         {
-            _scanLock.Release();
+            _ = _scanLock.Release();
         }
     }
 
@@ -145,7 +145,7 @@ internal sealed class SubtitleProcessingService
         }
         finally
         {
-            _scanLock.Release();
+            _ = _scanLock.Release();
         }
     }
 
@@ -180,7 +180,7 @@ internal sealed class SubtitleProcessingService
         }
         finally
         {
-            _scanLock.Release();
+            _ = _scanLock.Release();
         }
     }
 
@@ -207,7 +207,7 @@ internal sealed class SubtitleProcessingService
         }
         finally
         {
-            _scanLock.Release();
+            _ = _scanLock.Release();
         }
     }
 
@@ -488,7 +488,7 @@ internal sealed class SubtitleProcessingService
         }
         finally
         {
-            langSemaphore.Release();
+            _ = langSemaphore.Release();
         }
     }
 
@@ -616,7 +616,7 @@ internal sealed class SubtitleProcessingService
                 {
                     try
                     {
-                        process.Kill(entireProcessTree: true);
+                        _ = process.Kill(entireProcessTree: true);
                     }
                     catch (InvalidOperationException)
                     {

@@ -1,0 +1,60 @@
+name: Build plugin
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "Jellyfin.Plugin.AISubtitles/**"
+      - "build.yaml"
+      - "Directory.Build.props"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Build (Release)
+        run: dotnet build Jellyfin.Plugin.AISubtitles.slnx -c Release
+
+      - name: Refresh dist artifacts (DLL, zip, MD5)
+        run: |
+          set -e
+          DIST=dist/Jellyfin.Plugin.AISubtitles
+          mkdir -p "$DIST"
+          cp Jellyfin.Plugin.AISubtitles/bin/Release/net9.0/Jellyfin.Plugin.AISubtitles.dll "$DIST/"
+          md5sum "$DIST/Jellyfin.Plugin.AISubtitles.dll" "$DIST/meta.json" > dist/md5sums.txt
+          cd dist
+          rm -f Jellyfin.Plugin.AISubtitles.zip
+          zip -r Jellyfin.Plugin.AISubtitles.zip Jellyfin.Plugin.AISubtitles
+          cd ..
+
+      - name: Upload zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jellyfin.Plugin.AISubtitles
+          path: dist/Jellyfin.Plugin.AISubtitles.zip
+
+      - name: Commit dist back to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add dist/
+          if git diff --cached --quiet; then
+            echo "dist already up to date"
+          else
+            git commit -m "Build: refresh dist DLL + zip + md5sums [skip ci]"
+            git push
+          fi
