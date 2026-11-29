@@ -86,6 +86,44 @@ internal sealed class SubtitleProcessingService
     }
 
     /// <summary>
+    /// Scans all episodes of the given seasons.
+    /// </summary>
+    /// <param name="seasonIds">The season item ids.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The scan summary.</returns>
+    public async Task<ScanSummary> ScanSeasonsAsync(IReadOnlyList<Guid> seasonIds, CancellationToken cancellationToken)
+    {
+        var config = _plugin.Configuration;
+        var all = new List<BaseItem>();
+        foreach (var seasonId in seasonIds)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var season = _libraryManager.GetItemById(seasonId);
+            if (season == null)
+            {
+                continue;
+            }
+
+            var query = new InternalItemsQuery
+            {
+                Recursive = true,
+                IsFolder = false,
+                IncludeItemTypes = new[] { BaseItemKind.Episode },
+                ParentId = seasonId
+            };
+            var episodes = _libraryManager.GetItemList(query)
+                .Where(i => !string.IsNullOrEmpty(i.Path) && File.Exists(i.Path))
+                .ToList();
+            _logger.LogInformation("Saison {Season}: {Count} épisodes.", season.Name, episodes.Count);
+            all.AddRange(episodes);
+        }
+
+        var summary = await ProcessItemsAsync(all, 0, cancellationToken).ConfigureAwait(false);
+        PersistProcessedLog(summary);
+        return summary;
+    }
+
+    /// <summary>
     /// Scans all episodes of a series (limited by configuration).
     /// </summary>
     /// <param name="seriesId">The series id.</param>

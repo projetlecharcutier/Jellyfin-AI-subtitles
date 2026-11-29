@@ -5,7 +5,7 @@ namespace Jellyfin.Plugin.AISubtitles.Api;
 /// <summary>
 /// One generated AI subtitle file.
 /// </summary>
-internal sealed class HistoryItem
+public sealed class HistoryItem
 {
     /// <summary>
     /// Gets or sets the full file path.

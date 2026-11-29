@@ -115,6 +115,42 @@ public class AiSubtitlesController : ControllerBase
     }
 
     /// <summary>
+    /// Scans all episodes of the given seasons (admin only).
+    /// </summary>
+    /// <param name="seasonIds">The season ids to scan (JSON array of GUIDs).</param>
+    /// <returns>Accepted when the scan started.</returns>
+    [HttpPost("Scan/Seasons")]
+    [ProducesResponseType(StatusCodes.Status202Accepted)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public IActionResult ScanSeasons([FromBody] Guid[] seasonIds)
+    {
+        if (seasonIds == null || seasonIds.Length == 0)
+        {
+            return BadRequest("Tableau d\u2019ids de saisons requis.");
+        }
+
+        var engine = GetEngine();
+        _ = Task.Run(
+            async () =>
+            {
+                try
+                {
+                    var summary = await engine.ScanSeasonsAsync(seasonIds, CancellationToken.None).ConfigureAwait(false);
+                    _logger.LogInformation(
+                        "Scan saisons terminé: {Treated} traités, {Files} fichiers générés, {Errors} erreur(s).",
+                        summary.ItemsTreated,
+                        summary.FilesGenerated,
+                        summary.Errors);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Erreur lors du scan des saisons.");
+                }
+            });
+        return Accepted();
+    }
+
+    /// <summary>
     /// Lists all generated "-AI" subtitle files found in the library folders, paginated.
     /// </summary>
     /// <param name="page">The 1-based page number.</param>

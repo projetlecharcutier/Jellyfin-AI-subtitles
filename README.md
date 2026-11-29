@@ -68,6 +68,8 @@ Dans le dashboard Jellyfin (Avancé → Plugins → AI Subtitles) :
 
 Sur la page de configuration du plugin, le champ **« Rechercher un film ou un épisode »** interroge l'API Items de Jellyfin (films + épisodes, 20 résultats) ; chaque résultat a un bouton **« Scanner ce média »** qui appelle `POST /AISubtitles/Scan/Item/{id}`.
 
+- `POST /AISubtitles/Scan/Seasons` (body JSON `["guid", ...]`) : scanne tous les épisodes des saisons données. Utilisé par la page plugin : recherche d’une série → « Choisir les saisons… » → cases à cocher → « Lancer le scan des saisons cochées ».
+
 ## Page « Historique » (Extensions)
 
 Une page dédiée **« AI Subtitles - Historique »** (menu de gauche, section Extensions) liste **tous les fichiers `*-AI.srt`** trouvés dans les dossiers des médiathèques (chemin, taille, date de modification), **50 par page** avec pagination. Les données viennent de `GET /AISubtitles/History?page=N&pageSize=50`.

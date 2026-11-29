@@ -171,6 +171,74 @@
                     });
                 });
 
+            function loadSeasons(seriesId, seriesName, list) {
+                Dashboard.showLoadingMsg();
+                var userId = ApiClient.getCurrentUserId();
+                ApiClient.ajax({
+                    type: 'GET',
+                    dataType: 'json',
+                    url: ApiClient.getUrl('Users/' + userId + '/Items', {
+                        parentId: seriesId,
+                        includeItemTypes: 'Season',
+                        recursive: false,
+                        limit: 100,
+                        sortBy: 'SortName'
+                    })
+                }).then(function (result) {
+                    Dashboard.hideLoadingMsg();
+                    var seasons = result.Items || result.items || [];
+                    var box = document.createElement('div');
+                    box.style.margin = '8px 0 8px 24px; padding: 8px; border: 1px solid #444;';
+                    var title = document.createElement('div');
+                    title.textContent = 'Saisons de « ' + seriesName + ' » — coche celles à scanner :';
+                    title.style.fontWeight = 'bold';
+                    box.appendChild(title);
+                    seasons.forEach(function (season) {
+                        var seasonId = season.Id || season.id;
+                        var seasonName = season.Name || season.name || '';
+                        var row = document.createElement('div');
+                        var cb = document.createElement('input');
+                        cb.type = 'checkbox';
+                        cb.value = seasonId;
+                        cb.className = 'seasonCheckbox';
+                        cb.style.marginRight = '6px';
+                        var lab = document.createElement('label');
+                        lab.textContent = seasonName;
+                        row.appendChild(cb);
+                        row.appendChild(lab);
+                        box.appendChild(row);
+                    });
+                    var launch = document.createElement('button');
+                    launch.setAttribute('is', 'emby-button');
+                    launch.setAttribute('type', 'button');
+                    launch.className = 'raised button-submit emby-button';
+                    launch.style.marginTop = '8px';
+                    launch.textContent = 'Lancer le scan des saisons cochées';
+                    launch.addEventListener('click', function () {
+                        var ids = Array.prototype.map.call(box.querySelectorAll('.seasonCheckbox:checked'), function (c) { return c.value; });
+                        if (ids.length === 0) {
+                            Dashboard.alert('Coche au moins une saison.');
+                            return;
+                        }
+                        ApiClient.ajax({
+                            type: 'POST',
+                            url: ApiClient.getUrl('AISubtitles/Scan/Seasons'),
+                            contentType: 'application/json',
+                            data: JSON.stringify(ids)
+                        }).then(function () {
+                            Dashboard.alert('Scan IA lancé pour ' + ids.length + ' saison(s) de « ' + seriesName + ' » (voir logs et Historique).');
+                        }).catch(function (err) {
+                            Dashboard.alert('Échec du lancement: ' + ((err && err.status) ? 'HTTP ' + err.status : err));
+                        });
+                    });
+                    box.appendChild(launch);
+                    list.appendChild(box);
+                }).catch(function (err) {
+                    Dashboard.hideLoadingMsg();
+                    Dashboard.alert('Erreur chargement saisons: ' + ((err && err.status) ? 'HTTP ' + err.status : err));
+                });
+            }
+
             function searchItems() {
                 var term = document.querySelector('#ItemSearch').value.trim();
                 var list = document.querySelector('#ItemSearchResults');
@@ -185,7 +253,7 @@
                     dataType: 'json',
                     url: ApiClient.getUrl('Users/' + userId + '/Items', {
                         searchTerm: term,
-                        includeItemTypes: 'Movie,Episode',
+                        includeItemTypes: 'Movie,Episode,Series',
                         recursive: true,
                         limit: 20,
                         fields: 'Path',
@@ -201,7 +269,24 @@
                         var itemName = item.Name || item.name || '';
                         var itemPath = item.Path || item.path || '';
                         var itemId = item.Id || item.id;
+                        var itemType = item.Type || item.type || '';
                         label.textContent = itemName + (itemPath ? ' — ' + itemPath : '');
+                        if (itemType === 'Series') {
+                            var seasonsBtn = document.createElement('button');
+                            seasonsBtn.setAttribute('is', 'emby-button');
+                            seasonsBtn.setAttribute('type', 'button');
+                            seasonsBtn.className = 'raised emby-button';
+                            seasonsBtn.style.marginLeft = '8px';
+                            seasonsBtn.textContent = 'Choisir les saisons…';
+                            seasonsBtn.addEventListener('click', function () {
+                                loadSeasons(itemId, itemName, list);
+                            });
+                            li.appendChild(label);
+                            li.appendChild(seasonsBtn);
+                            list.appendChild(li);
+                            return;
+                        }
+
                         var btn = document.createElement('button');
                         btn.setAttribute('is', 'emby-button');
                         btn.setAttribute('type', 'button');
