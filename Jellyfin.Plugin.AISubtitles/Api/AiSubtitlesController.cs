@@ -1,7 +1,4 @@
 using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using MediaBrowser.Controller.Library;
@@ -158,47 +155,11 @@ public class AiSubtitlesController : ControllerBase
     /// <returns>The paginated list.</returns>
     [HttpGet("History")]
     [ProducesResponseType(StatusCodes.Status200OK)]
-    public IActionResult GetHistory([FromQuery] int page = 1, [FromQuery] int pageSize = 50)
+    public async Task<IActionResult> GetHistory([FromQuery] int page = 1, [FromQuery] int pageSize = 50)
     {
-        page = Math.Max(1, page);
-        pageSize = Math.Clamp(pageSize, 1, 200);
-        var roots = _libraryManager.GetVirtualFolders()
-            .SelectMany(v => v.Locations)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        var files = new List<HistoryItem>();
-        foreach (var root in roots)
-        {
-            IEnumerable<string> found;
-            try
-            {
-                found = Directory.EnumerateFiles(root, "*-AI.srt", SearchOption.AllDirectories);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Lecture du dossier impossible: {Root}.", root);
-                continue;
-            }
-
-            foreach (var file in found)
-            {
-                try
-                {
-                    var info = new FileInfo(file);
-                    files.Add(new HistoryItem { Path = file, Size = info.Length, Modified = info.LastWriteTimeUtc });
-                }
-                catch (IOException)
-                {
-                }
-                catch (UnauthorizedAccessException)
-                {
-                }
-            }
-        }
-
-        var ordered = files.OrderByDescending(f => f.Modified).ToList();
-        var items = ordered.Skip((page - 1) * pageSize).Take(pageSize).ToList();
-        return Ok(new { total = ordered.Count, page, pageSize, items });
+        var engine = GetEngine();
+        var result = await engine.GetHistoryAsync(page, pageSize, HttpContext.RequestAborted).ConfigureAwait(false);
+        return Ok(result);
     }
 
     private static Services.SubtitleProcessingService GetEngine()

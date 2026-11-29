@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -19,6 +20,7 @@ internal sealed class MistralClient
     private const int MaxAttempts = 3;
 
     private static readonly HttpClient HttpClient = new();
+    private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromSeconds(60);
 
     private readonly ILogger<MistralClient> _logger;
 
@@ -64,6 +66,7 @@ internal sealed class MistralClient
             user.Append(i + 1).Append(": ").AppendLine(lines[i]);
         }
 
+        var stopwatch = Stopwatch.StartNew();
         for (var attempt = 1; attempt <= MaxAttempts; attempt++)
         {
             try
@@ -89,15 +92,30 @@ internal sealed class MistralClient
                 var body = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
-                    throw new InvalidOperationException("Erreur API Mistral " + ((int)response.StatusCode) + ": " + body);
+                    throw new MistralHttpException(
+                        (int)response.StatusCode,
+                        "Erreur API Mistral " + ((int)response.StatusCode) + ": " + body,
+                        response.Headers.RetryAfter?.Delta);
                 }
 
-                return ParseTranslatedLines(body, lines);
+                var translated = ParseTranslatedLines(body, lines);
+                LogUsage(body, stopwatch.Elapsed);
+                return translated;
             }
-            catch (Exception ex) when (attempt < MaxAttempts)
+            catch (OperationCanceledException)
             {
-                _logger.LogWarning(ex, "Traduction Mistral: tentative {Attempt}/{Max} échouée.", attempt, MaxAttempts);
-                await Task.Delay(TimeSpan.FromSeconds(2 * attempt), cancellationToken).ConfigureAwait(false);
+                throw;
+            }
+            catch (Exception ex) when (attempt < MaxAttempts && ShouldRetry(ex))
+            {
+                var delay = GetRetryDelay(ex, attempt);
+                _logger.LogWarning(
+                    ex,
+                    "Traduction Mistral: tentative {Attempt}/{Max} échouée, nouvelle tentative dans {DelaySeconds}s.",
+                    attempt,
+                    MaxAttempts,
+                    delay.TotalSeconds);
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -183,5 +201,56 @@ internal sealed class MistralClient
         }
 
         return result;
+    }
+
+    private static bool ShouldRetry(Exception ex)
+        => ex is not MistralHttpException http || http.StatusCode == 429 || http.StatusCode >= 500;
+
+    private static TimeSpan GetRetryDelay(Exception ex, int attempt)
+    {
+        if (ex is MistralHttpException http && http.RetryAfter is { } retryAfter)
+        {
+            return TimeSpan.FromSeconds(Math.Min(MaxRetryDelay.TotalSeconds, retryAfter.TotalSeconds));
+        }
+
+        var backoff = TimeSpan.FromSeconds(Math.Min(MaxRetryDelay.TotalSeconds, Math.Pow(2, attempt)));
+        return backoff + TimeSpan.FromMilliseconds(Random.Shared.Next(0, 1000));
+    }
+
+    private void LogUsage(string responseBody, TimeSpan elapsed)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(responseBody);
+            if (document.RootElement.TryGetProperty("usage", out var usage))
+            {
+                var promptTokens = usage.TryGetProperty("prompt_tokens", out var prompt) ? prompt.GetInt32() : 0;
+                var completionTokens = usage.TryGetProperty("completion_tokens", out var completion) ? completion.GetInt32() : 0;
+                var totalTokens = usage.TryGetProperty("total_tokens", out var total) ? total.GetInt32() : 0;
+                _logger.LogInformation(
+                    "Mistral: appel terminé en {ElapsedMs} ms, tokens prompt={PromptTokens}, completion={CompletionTokens}, total={TotalTokens}.",
+                    elapsed.TotalMilliseconds,
+                    promptTokens,
+                    completionTokens,
+                    totalTokens);
+            }
+        }
+        catch (JsonException)
+        {
+        }
+    }
+
+    private sealed class MistralHttpException : Exception
+    {
+        public MistralHttpException(int statusCode, string message, TimeSpan? retryAfter)
+            : base(message)
+        {
+            StatusCode = statusCode;
+            RetryAfter = retryAfter;
+        }
+
+        public int StatusCode { get; }
+
+        public TimeSpan? RetryAfter { get; }
     }
 }

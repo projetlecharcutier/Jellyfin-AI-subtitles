@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
+using Jellyfin.Plugin.AISubtitles.Api;
 using Jellyfin.Plugin.AISubtitles.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -23,10 +24,13 @@ namespace Jellyfin.Plugin.AISubtitles.Services;
 /// </summary>
 internal sealed class SubtitleProcessingService
 {
-    private const int CuesPerRequest = 40;
     private const int MaxScanWindow = 500;
     private const int MaxProcessedLogEntries = 20;
     private const int RequestDelayMs = 500;
+    private const int MaxLinesPerRequest = 1500;
+    private const int MaxCuesPerRequest = 200;
+    private const int MaxConcurrentLanguages = 3;
+    private const int HistoryCacheTtlSeconds = 60;
 
     private readonly Plugin _plugin;
     private readonly ILibraryManager _libraryManager;
@@ -34,6 +38,11 @@ internal sealed class SubtitleProcessingService
     private readonly IDirectoryService _directoryService;
     private readonly MistralClient _mistral;
     private readonly ILogger<SubtitleProcessingService> _logger;
+    private readonly SemaphoreSlim _scanLock = new(1, 1);
+    private readonly object _summarySync = new();
+    private readonly object _historySync = new();
+    private List<HistoryItem> _historyCache = new();
+    private DateTime _historyCacheUtc = DateTime.MinValue;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SubtitleProcessingService"/> class.
@@ -64,8 +73,9 @@ internal sealed class SubtitleProcessingService
     /// Scans the most recently added movies and episodes (limited by configuration).
     /// </summary>
     /// <param name="cancellationToken">The cancellation token.</param>
+    /// <param name="progress">Optional progress reporter (0-100).</param>
     /// <returns>The scan summary.</returns>
-    public async Task<ScanSummary> ScanRecentItemsAsync(CancellationToken cancellationToken)
+    public async Task<ScanSummary> ScanRecentItemsAsync(CancellationToken cancellationToken, IProgress<double>? progress = null)
     {
         var config = _plugin.Configuration;
         var query = new InternalItemsQuery
@@ -80,9 +90,17 @@ internal sealed class SubtitleProcessingService
             .Take(MaxScanWindow)
             .ToList();
         _logger.LogInformation("Scan des {Count} derniers médias, arrêt après {Limit} média(s) traité(s).", items.Count, config.MaxTreatments);
-        var summary = await ProcessItemsAsync(items, Math.Max(1, config.MaxTreatments), cancellationToken).ConfigureAwait(false);
-        PersistProcessedLog(summary);
-        return summary;
+        await _scanLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var summary = await ProcessItemsAsync(items, Math.Max(1, config.MaxTreatments), cancellationToken, progress).ConfigureAwait(false);
+            PersistProcessedLog(summary);
+            return summary;
+        }
+        finally
+        {
+            _scanLock.Release();
+        }
     }
 
     /// <summary>
@@ -118,9 +136,17 @@ internal sealed class SubtitleProcessingService
             all.AddRange(episodes);
         }
 
-        var summary = await ProcessItemsAsync(all, 0, cancellationToken).ConfigureAwait(false);
-        PersistProcessedLog(summary);
-        return summary;
+        await _scanLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var summary = await ProcessItemsAsync(all, 0, cancellationToken).ConfigureAwait(false);
+            PersistProcessedLog(summary);
+            return summary;
+        }
+        finally
+        {
+            _scanLock.Release();
+        }
     }
 
     /// <summary>
@@ -145,9 +171,17 @@ internal sealed class SubtitleProcessingService
             .Take(Math.Max(1, config.SeriesEpisodeLimit))
             .ToList();
         _logger.LogInformation("Scan de la série {SeriesId}: {Count} épisodes ({Limit} max).", seriesId, items.Count, config.SeriesEpisodeLimit);
-        var summary = await ProcessItemsAsync(items, 0, cancellationToken).ConfigureAwait(false);
-        PersistProcessedLog(summary);
-        return summary;
+        await _scanLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var summary = await ProcessItemsAsync(items, 0, cancellationToken).ConfigureAwait(false);
+            PersistProcessedLog(summary);
+            return summary;
+        }
+        finally
+        {
+            _scanLock.Release();
+        }
     }
 
     /// <summary>
@@ -156,7 +190,7 @@ internal sealed class SubtitleProcessingService
     /// <param name="itemId">The item id.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>The scan summary.</returns>
-    public Task<ScanSummary> ProcessSingleItemAsync(Guid itemId, CancellationToken cancellationToken)
+    public async Task<ScanSummary> ProcessSingleItemAsync(Guid itemId, CancellationToken cancellationToken)
     {
         var item = _libraryManager.GetItemById(itemId);
         if (item == null)
@@ -164,18 +198,97 @@ internal sealed class SubtitleProcessingService
             throw new InvalidOperationException("Média introuvable: " + itemId);
         }
 
-        return ProcessItemsAsync(new[] { item }, 0, cancellationToken).ContinueWith(
-            t =>
-            {
-                PersistProcessedLog(t.Result);
-                return t.Result;
-            },
-            cancellationToken,
-            TaskContinuationOptions.None,
-            TaskScheduler.Default);
+        await _scanLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var summary = await ProcessItemsAsync(new[] { item }, 0, cancellationToken).ConfigureAwait(false);
+            PersistProcessedLog(summary);
+            return summary;
+        }
+        finally
+        {
+            _scanLock.Release();
+        }
     }
 
-    private async Task<ScanSummary> ProcessItemsAsync(IReadOnlyList<BaseItem> items, int maxTreatments, CancellationToken cancellationToken)
+    /// <summary>
+    /// Lists all generated "-AI" subtitle files found in the library folders, paginated, with a short-lived cache.
+    /// </summary>
+    /// <param name="page">The 1-based page number.</param>
+    /// <param name="pageSize">The page size (max 200).</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The paginated list.</returns>
+    public async Task<HistoryPageResult> GetHistoryAsync(int page, int pageSize, CancellationToken cancellationToken)
+    {
+        page = Math.Max(1, page);
+        pageSize = Math.Clamp(pageSize, 1, 200);
+        List<HistoryItem>? cached;
+        lock (_historySync)
+        {
+            cached = _historyCacheUtc != DateTime.MinValue && DateTime.UtcNow - _historyCacheUtc < TimeSpan.FromSeconds(HistoryCacheTtlSeconds)
+                ? _historyCache
+                : null;
+        }
+
+        var all = cached ?? await Task.Run(() => EnumerateHistory(), cancellationToken).ConfigureAwait(false);
+        if (cached == null)
+        {
+            lock (_historySync)
+            {
+                _historyCache = all;
+                _historyCacheUtc = DateTime.UtcNow;
+            }
+        }
+
+        var items = all.Skip((page - 1) * pageSize).Take(pageSize).ToList();
+        return new HistoryPageResult { Total = all.Count, Page = page, PageSize = pageSize, Items = items };
+    }
+
+    private List<HistoryItem> EnumerateHistory()
+    {
+        var roots = _libraryManager.GetVirtualFolders()
+            .SelectMany(v => v.Locations)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            IgnoreInaccessible = true
+        };
+        var files = new List<HistoryItem>();
+        foreach (var root in roots)
+        {
+            List<string> found;
+            try
+            {
+                found = Directory.EnumerateFiles(root, "*-AI.srt", options).ToList();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "Lecture du dossier impossible: {Root}.", root);
+                continue;
+            }
+
+            foreach (var file in found)
+            {
+                try
+                {
+                    var info = new FileInfo(file);
+                    files.Add(new HistoryItem { Path = file, Size = info.Length, Modified = info.LastWriteTimeUtc });
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+
+        return files.OrderByDescending(f => f.Modified).ToList();
+    }
+
+    private async Task<ScanSummary> ProcessItemsAsync(IReadOnlyList<BaseItem> items, int maxTreatments, CancellationToken cancellationToken, IProgress<double>? progress = null)
     {
         var summary = new ScanSummary();
         foreach (var item in items)
@@ -183,6 +296,7 @@ internal sealed class SubtitleProcessingService
             cancellationToken.ThrowIfCancellationRequested();
             var generated = 0;
             var treated = false;
+            var stopwatch = Stopwatch.StartNew();
             try
             {
                 (treated, generated) = await ProcessItemAsync(item, summary, cancellationToken).ConfigureAwait(false);
@@ -205,7 +319,10 @@ internal sealed class SubtitleProcessingService
                 summary.ProcessedEntries.Add(
                     DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)
                     + " | " + item.Path + " | " + generated + " fichier(s) généré(s)");
+                _logger.LogInformation("Média {Path} traité en {ElapsedMs} ms ({Generated} fichier(s)).", item.Path, stopwatch.ElapsedMilliseconds, generated);
             }
+
+            progress?.Report(items.Count == 0 ? 100.0 : 100.0 * summary.ItemsProcessed / items.Count);
 
             if (maxTreatments > 0 && summary.ItemsTreated >= maxTreatments)
             {
@@ -272,45 +389,15 @@ internal sealed class SubtitleProcessingService
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        var mediaDir = Path.GetDirectoryName(item.Path)!;
-        var baseName = Path.GetFileNameWithoutExtension(item.Path);
-        var generated = 0;
+        using var langSemaphore = new SemaphoreSlim(MaxConcurrentLanguages);
+        var langTasks = new List<Task<int>>(targets.Count);
         foreach (var lang in targets)
         {
-            if (string.Equals(lang, sourceLanguage, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            var outputPath = Path.Combine(mediaDir, baseName + "." + LanguageNames.FullName(lang) + "-AI.srt");
-            if (File.Exists(outputPath))
-            {
-                summary.FilesSkippedExisting++;
-                _logger.LogInformation("Fichier existant ignoré: {Path}.", outputPath);
-                continue;
-            }
-
-            var translated = await TranslateCuesAsync(config, lang, cues, cancellationToken).ConfigureAwait(false);
-            try
-            {
-                using (var fileStream = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (var writer = new StreamWriter(fileStream, new UTF8Encoding(false)))
-                {
-                    await writer.WriteAsync(SubtitleText.ToSrt(translated).AsMemory(), cancellationToken).ConfigureAwait(false);
-                }
-            }
-            catch (IOException)
-            {
-                summary.FilesSkippedExisting++;
-                _logger.LogInformation("Fichier existant ignoré (aucun écrasement): {Path}.", outputPath);
-                continue;
-            }
-
-            generated++;
-            summary.FilesGenerated++;
-            summary.Messages.Add("Généré: " + outputPath);
-            _logger.LogInformation("Sous-titre IA généré: {Path}.", outputPath);
+            langTasks.Add(ProcessTargetLanguageAsync(item, config, sourceLanguage, lang, cues, summary, langSemaphore, cancellationToken));
         }
+
+        var results = await Task.WhenAll(langTasks).ConfigureAwait(false);
+        var generated = results.Sum();
 
         if (generated > 0)
         {
@@ -318,6 +405,91 @@ internal sealed class SubtitleProcessingService
         }
 
         return (true, generated);
+    }
+
+    private async Task<int> ProcessTargetLanguageAsync(
+        BaseItem item,
+        PluginConfiguration config,
+        string sourceLanguage,
+        string lang,
+        List<SubtitleCue> cues,
+        ScanSummary summary,
+        SemaphoreSlim langSemaphore,
+        CancellationToken cancellationToken)
+    {
+        if (string.Equals(lang, sourceLanguage, StringComparison.OrdinalIgnoreCase))
+        {
+            return 0;
+        }
+
+        await langSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var mediaDir = Path.GetDirectoryName(item.Path)!;
+            var baseName = Path.GetFileNameWithoutExtension(item.Path);
+            var outputPath = Path.Combine(mediaDir, baseName + "." + LanguageNames.FullName(lang) + "-AI.srt");
+            if (File.Exists(outputPath))
+            {
+                lock (_summarySync)
+                {
+                    summary.FilesSkippedExisting++;
+                }
+
+                _logger.LogInformation("Fichier existant ignoré: {Path}.", outputPath);
+                return 0;
+            }
+
+            try
+            {
+                var translated = await TranslateCuesAsync(config, lang, cues, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    using (var fileStream = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    using (var writer = new StreamWriter(fileStream, new UTF8Encoding(false)))
+                    {
+                        await writer.WriteAsync(SubtitleText.ToSrt(translated).AsMemory(), cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                catch (IOException)
+                {
+                    lock (_summarySync)
+                    {
+                        summary.FilesSkippedExisting++;
+                    }
+
+                    _logger.LogInformation("Fichier existant ignoré (aucun écrasement): {Path}.", outputPath);
+                    return 0;
+                }
+
+                lock (_summarySync)
+                {
+                    summary.FilesGenerated++;
+                    summary.Messages.Add("Généré: " + outputPath);
+                }
+
+                _logger.LogInformation("Sous-titre IA généré: {Path}.", outputPath);
+                return 1;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lock (_summarySync)
+                {
+                    summary.Errors++;
+                    summary.Messages.Add("Erreur sur " + outputPath + ": " + ex.Message);
+                }
+
+                _logger.LogError(ex, "Erreur lors de la génération de {Path}.", outputPath);
+                return 0;
+            }
+        }
+        finally
+        {
+            langSemaphore.Release();
+        }
     }
 
     private async Task<List<SubtitleCue>> TranslateCuesAsync(
@@ -330,9 +502,21 @@ internal sealed class SubtitleProcessingService
             .Select(c => new SubtitleCue { Index = c.Index, Timecode = c.Timecode, Lines = new List<string>(c.Lines) })
             .ToList();
         var languageName = LanguageNames.FullName(langCode);
-        for (var start = 0; start < cues.Count; start += CuesPerRequest)
+        var start = 0;
+        while (start < cues.Count)
         {
-            var chunk = cues.Skip(start).Take(CuesPerRequest).ToList();
+            var chunk = new List<SubtitleCue>();
+            var lineCount = 0;
+            while (start + chunk.Count < cues.Count
+                && chunk.Count < MaxCuesPerRequest
+                && (chunk.Count == 0 || lineCount + cues[start + chunk.Count].Lines.Count <= MaxLinesPerRequest))
+            {
+                lineCount += cues[start + chunk.Count].Lines.Count;
+                chunk.Add(cues[start + chunk.Count]);
+            }
+
+            var chunkStart = start;
+            start += chunk.Count;
             var mapping = new List<(int Cue, int Line)>();
             var lines = new List<string>();
             for (var c = 0; c < chunk.Count; c++)
@@ -354,7 +538,7 @@ internal sealed class SubtitleProcessingService
             await Task.Delay(RequestDelayMs, cancellationToken).ConfigureAwait(false);
             for (var i = 0; i < mapping.Count; i++)
             {
-                result[start + mapping[i].Cue].Lines[mapping[i].Line] = translated[i];
+                result[chunkStart + mapping[i].Cue].Lines[mapping[i].Line] = translated[i];
             }
         }
 
@@ -423,15 +607,34 @@ internal sealed class SubtitleProcessingService
 
             using (process)
             {
-            var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-            var error = await errorTask.ConfigureAwait(false);
-            if (process.ExitCode != 0 || !File.Exists(tempFile))
-            {
-                throw new InvalidOperationException("ffmpeg a échoué: " + error);
-            }
+                var errorTask = process.StandardError.ReadToEndAsync();
+                try
+                {
+                    await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                    catch (System.ComponentModel.Win32Exception)
+                    {
+                    }
 
-            return await File.ReadAllTextAsync(tempFile, cancellationToken).ConfigureAwait(false);
+                    throw;
+                }
+
+                var error = await errorTask.ConfigureAwait(false);
+                if (process.ExitCode != 0 || !File.Exists(tempFile))
+                {
+                    throw new InvalidOperationException("ffmpeg a échoué: " + error);
+                }
+
+                return await File.ReadAllTextAsync(tempFile, cancellationToken).ConfigureAwait(false);
             }
         }
         finally

@@ -62,7 +62,8 @@ internal sealed class AiSubtitleScanTask : IScheduledTask
             return;
         }
 
-        var summary = await _plugin.Engine.ScanRecentItemsAsync(cancellationToken).ConfigureAwait(false);
+        var summary = await _plugin.Engine.ScanRecentItemsAsync(cancellationToken, progress).ConfigureAwait(false);
+        progress.Report(100);
         config.LastAutoScanUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
         _plugin.SaveConfiguration();
         _logger.LogInformation(
