@@ -22,7 +22,7 @@ namespace Jellyfin.Plugin.AISubtitles.Services;
 /// Scans library items, finds an existing subtitle to use as source and generates
 /// AI translated "-AI" subtitle files next to the media file.
 /// </summary>
-internal sealed class SubtitleProcessingService
+internal sealed class SubtitleProcessingService : IDisposable
 {
     private const int MaxScanWindow = 500;
     private const int MaxProcessedLogEntries = 20;
@@ -67,6 +67,13 @@ internal sealed class SubtitleProcessingService
         _directoryService = directoryService;
         _mistral = mistral;
         _logger = logger;
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        _scanLock.Dispose();
+        GC.SuppressFinalize(this);
     }
 
     /// <summary>
@@ -607,7 +614,7 @@ internal sealed class SubtitleProcessingService
 
             using (process)
             {
-                var errorTask = process.StandardError.ReadToEndAsync();
+                var errorTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
                 try
                 {
                     await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
@@ -616,7 +623,7 @@ internal sealed class SubtitleProcessingService
                 {
                     try
                     {
-                        _ = process.Kill(entireProcessTree: true);
+                        process.Kill(entireProcessTree: true);
                     }
                     catch (InvalidOperationException)
                     {

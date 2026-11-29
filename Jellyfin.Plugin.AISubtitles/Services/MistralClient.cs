@@ -69,6 +69,8 @@ internal sealed class MistralClient
         var stopwatch = Stopwatch.StartNew();
         for (var attempt = 1; attempt <= MaxAttempts; attempt++)
         {
+            var statusCode = 0;
+            TimeSpan? retryAfter = null;
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint);
@@ -92,10 +94,9 @@ internal sealed class MistralClient
                 var body = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
-                    throw new MistralHttpException(
-                        (int)response.StatusCode,
-                        "Erreur API Mistral " + ((int)response.StatusCode) + ": " + body,
-                        response.Headers.RetryAfter?.Delta);
+                    statusCode = (int)response.StatusCode;
+                    retryAfter = response.Headers.RetryAfter?.Delta;
+                    throw new InvalidOperationException("Erreur API Mistral " + statusCode + ": " + body);
                 }
 
                 var translated = ParseTranslatedLines(body, lines);
@@ -106,9 +107,11 @@ internal sealed class MistralClient
             {
                 throw;
             }
-            catch (Exception ex) when (attempt < MaxAttempts && ShouldRetry(ex))
+            catch (Exception ex) when (attempt < MaxAttempts && (statusCode == 0 || statusCode == 429 || statusCode >= 500))
             {
-                var delay = GetRetryDelay(ex, attempt);
+                var delay = retryAfter is { } retry
+                    ? TimeSpan.FromSeconds(Math.Min(MaxRetryDelay.TotalSeconds, retry.TotalSeconds))
+                    : TimeSpan.FromSeconds(Math.Min(MaxRetryDelay.TotalSeconds, Math.Pow(2, attempt))) + TimeSpan.FromMilliseconds(Random.Shared.Next(0, 1000));
                 _logger.LogWarning(
                     ex,
                     "Traduction Mistral: tentative {Attempt}/{Max} échouée, nouvelle tentative dans {DelaySeconds}s.",
@@ -203,20 +206,6 @@ internal sealed class MistralClient
         return result;
     }
 
-    private static bool ShouldRetry(Exception ex)
-        => ex is not MistralHttpException http || http.StatusCode == 429 || http.StatusCode >= 500;
-
-    private static TimeSpan GetRetryDelay(Exception ex, int attempt)
-    {
-        if (ex is MistralHttpException http && http.RetryAfter is { } retryAfter)
-        {
-            return TimeSpan.FromSeconds(Math.Min(MaxRetryDelay.TotalSeconds, retryAfter.TotalSeconds));
-        }
-
-        var backoff = TimeSpan.FromSeconds(Math.Min(MaxRetryDelay.TotalSeconds, Math.Pow(2, attempt)));
-        return backoff + TimeSpan.FromMilliseconds(Random.Shared.Next(0, 1000));
-    }
-
     private void LogUsage(string responseBody, TimeSpan elapsed)
     {
         try
@@ -240,17 +229,4 @@ internal sealed class MistralClient
         }
     }
 
-    private sealed class MistralHttpException : Exception
-    {
-        public MistralHttpException(int statusCode, string message, TimeSpan? retryAfter)
-            : base(message)
-        {
-            StatusCode = statusCode;
-            RetryAfter = retryAfter;
-        }
-
-        public int StatusCode { get; }
-
-        public TimeSpan? RetryAfter { get; }
-    }
 }
