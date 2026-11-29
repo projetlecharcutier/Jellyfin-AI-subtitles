@@ -228,5 +228,4 @@ internal sealed class MistralClient
         {
         }
     }
-
 }
