@@ -1,0 +1,2 @@
+4c40992c60c57c17cf250202d766cf9e  dist/Jellyfin.Plugin.AISubtitles/Jellyfin.Plugin.AISubtitles.dll
+bef7f130f618eb3d060e0e4a054958f5  dist/Jellyfin.Plugin.AISubtitles/meta.json
